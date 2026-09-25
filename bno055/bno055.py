@@ -164,6 +164,9 @@ def main(args=None):
             node.destroy_timer(status_timer)
         except UnboundLocalError:
             node.get_logger().info('No timers to shutdown')
+        if node.sensor is not None:
+            # Out of fusion, so the next start's first request is not refused with 0x07.
+            node.sensor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
 

@@ -63,35 +63,92 @@ class SensorService:
         self.pub_calib_status = node.create_publisher(String, prefix + 'calib_status', QoSProf)
         self.srv = self.node.create_service(Trigger, prefix + 'calibration_request', self.calibration_request_callback)
 
+    # The first contact is retried rather than fatal. A chip that stayed powered since the last run
+    # is still fusing in NDOF, and a fusing chip answers a share of UART requests with 0x07
+    # (BUS_OVER_RUN) -- which get_sensor_data() already treats as "ask again". Exiting on it here
+    # was the IMU missing for a whole session, on a coin toss per start. 2 s also covers the
+    # 650 ms power-on reset of a chip powered up just before the launch.
+    FIRST_CONTACT_ATTEMPTS = 40
+    FIRST_CONTACT_INTERVAL = 0.05
+    WRITE_ATTEMPTS = 3
+    WRITE_INTERVAL = 0.01
+    # Datasheet table 3-6: any mode -> CONFIG takes 19 ms, CONFIG -> any mode 7 ms. PWR_MODE,
+    # UNIT_SEL and AXIS_MAP are only writable in CONFIG mode.
+    TO_CONFIG_DELAY = 0.025
+    FROM_CONFIG_DELAY = 0.01
+
+    def flush_input(self):
+        """Drop whatever is waiting on a UART connection; a no-op on I2C."""
+        serial_connection = getattr(self.con, 'serialConnection', None)
+        if serial_connection is not None:
+            try:
+                serial_connection.reset_input_buffer()
+            except Exception:  # noqa: B902
+                pass
+
+    def write_retry(self, reg_addr, data: bytes, what):
+        """Write one register, retrying a transient refusal; warn only if every attempt fails."""
+        for attempt in range(self.WRITE_ATTEMPTS):
+            if self.con.transmit(reg_addr, len(data), data):
+                return True
+            self.flush_input()
+            sleep(self.WRITE_INTERVAL)
+        self.node.get_logger().warn('Unable to %s (%d attempts).' % (what, self.WRITE_ATTEMPTS))
+        return False
+
+    def first_contact(self):
+        """Stop any fusion left running, then read the chip ID. Exit only if that never works."""
+        last_error = None
+        for attempt in range(1, self.FIRST_CONTACT_ATTEMPTS + 1):
+            self.flush_input()
+            # Into CONFIG first: once fusion stops, 0x07 stops being an answer for the rest of
+            # configure(). A refusal here is fine, the chip-ID read below decides.
+            self.con.transmit(registers.BNO055_OPR_MODE_ADDR, 1,
+                              bytes([registers.OPERATION_MODE_CONFIG]))
+            sleep(self.TO_CONFIG_DELAY)
+            try:
+                data = self.con.receive(registers.BNO055_CHIP_ID_ADDR, 1)
+                if data[0] != registers.BNO055_ID:
+                    raise IOError('Device ID=%s is incorrect' % data)
+                if attempt > 1:
+                    self.node.get_logger().info(
+                        'IMU answered on attempt %d (last refusal: %s)' % (attempt, last_error))
+                return
+            except Exception as e:  # noqa: B902
+                last_error = '%s: %s' % (type(e).__name__, e)
+                if attempt == 1 or attempt % 10 == 0:
+                    self.node.get_logger().warn(
+                        'Retrying first contact with the IMU (attempt %d): %s' % (attempt, last_error))
+                sleep(self.FIRST_CONTACT_INTERVAL)
+        self.node.get_logger().error(
+            'Communication error: no valid answer from the IMU in %d attempts, last: %s'
+            % (self.FIRST_CONTACT_ATTEMPTS, last_error))
+        self.node.get_logger().error('Shutting down ROS node...')
+        sys.exit(1)
+
+    def shutdown(self):
+        """Leave the chip in CONFIG mode, so the next start does not find it fusing."""
+        try:
+            self.con.transmit(registers.BNO055_OPR_MODE_ADDR, 1,
+                              bytes([registers.OPERATION_MODE_CONFIG]))
+        except Exception:  # noqa: B902
+            pass
+
     def configure(self):
         """Configure the IMU sensor hardware."""
         self.node.get_logger().info('Configuring device...')
-        try:
-            data = self.con.receive(registers.BNO055_CHIP_ID_ADDR, 1)
-            if data[0] != registers.BNO055_ID:
-                raise IOError('Device ID=%s is incorrect' % data)
-            # print("device sent ", binascii.hexlify(data))
-        except Exception as e:  # noqa: B902
-            # This is the first communication - exit if it does not work
-            self.node.get_logger().error('Communication error: %s' % e)
-            self.node.get_logger().error('Shutting down ROS node...')
-            sys.exit(1)
+        self.first_contact()
 
         # IMU connected => apply IMU Configuration:
-        if not (self.con.transmit(registers.BNO055_OPR_MODE_ADDR, 1, bytes([registers.OPERATION_MODE_CONFIG]))):
-            self.node.get_logger().warn('Unable to set IMU into config mode.')
+        if self.write_retry(registers.BNO055_OPR_MODE_ADDR,
+                            bytes([registers.OPERATION_MODE_CONFIG]), 'set IMU into config mode'):
+            sleep(self.TO_CONFIG_DELAY)
 
-        if not (self.con.transmit(registers.BNO055_PWR_MODE_ADDR, 1, bytes([registers.POWER_MODE_NORMAL]))):
-            self.node.get_logger().warn('Unable to set IMU normal power mode.')
-
-        if not (self.con.transmit(registers.BNO055_PAGE_ID_ADDR, 1, bytes([0x00]))):
-            self.node.get_logger().warn('Unable to set IMU register page 0.')
-
-        if not (self.con.transmit(registers.BNO055_SYS_TRIGGER_ADDR, 1, bytes([0x00]))):
-            self.node.get_logger().warn('Unable to start IMU.')
-
-        if not (self.con.transmit(registers.BNO055_UNIT_SEL_ADDR, 1, bytes([0x83]))):
-            self.node.get_logger().warn('Unable to set IMU units.')
+        self.write_retry(registers.BNO055_PWR_MODE_ADDR, bytes([registers.POWER_MODE_NORMAL]),
+                         'set IMU normal power mode')
+        self.write_retry(registers.BNO055_PAGE_ID_ADDR, bytes([0x00]), 'set IMU register page 0')
+        self.write_retry(registers.BNO055_SYS_TRIGGER_ADDR, bytes([0x00]), 'start IMU')
+        self.write_retry(registers.BNO055_UNIT_SEL_ADDR, bytes([0x83]), 'set IMU units')
 
         # The sensor placement configuration (Axis remapping) defines the
         # position and orientation of the sensor mount.
@@ -106,13 +163,18 @@ class SensorService:
             'P6': bytes(b'\x21\x07'),
             'P7': bytes(b'\x24\x05')
         }
-        if not (self.con.transmit(registers.BNO055_AXIS_MAP_CONFIG_ADDR, 2,
-                                  mount_positions[self.param.placement_axis_remap.value])):
-            self.node.get_logger().warn('Unable to set sensor placement configuration.')
+        self.write_retry(registers.BNO055_AXIS_MAP_CONFIG_ADDR,
+                         mount_positions[self.param.placement_axis_remap.value],
+                         'set sensor placement configuration')
 
         # Show the current sensor offsets
         self.node.get_logger().info('Current sensor offsets:')
-        self.print_calib_data()
+        try:
+            self.print_calib_data()
+        except Exception as e:  # noqa: B902
+            # Informational only; a refused read here must not cost the node its IMU.
+            self.node.get_logger().warn('Reading sensor offsets failed with %s: %s'
+                                        % (type(e).__name__, e))
         if self.param.set_offsets.value:
             configured_offsets = \
                 self.set_calib_offsets(
@@ -132,8 +194,9 @@ class SensorService:
         device_mode = self.param.operation_mode.value
         self.node.get_logger().info(f"Setting device_mode to {device_mode}")
 
-        if not (self.con.transmit(registers.BNO055_OPR_MODE_ADDR, 1, bytes([device_mode]))):
-            self.node.get_logger().warn('Unable to set IMU operation mode into operation mode.')
+        if self.write_retry(registers.BNO055_OPR_MODE_ADDR, bytes([device_mode]),
+                            'set IMU operation mode into operation mode'):
+            sleep(self.FROM_CONFIG_DELAY)
 
         self.node.get_logger().info('Bosch BNO055 IMU configuration complete.')
 

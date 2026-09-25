@@ -69,10 +69,14 @@ class UART(Connector):
         self.node.get_logger().info('Opening serial port: "%s"...' % self.port)
 
         try:
-            self.serialConnection = serial.Serial(self.port, self.baudrate, timeout=self.timeout)
-        except serial.serialutil.SerialException:
-            self.node.get_logger().info('Unable to connect to IMU at port ' + self.port)
-            self.node.get_logger().info('Check to make sure your device is connected')
+            # exclusive: a second bno055 on the same port (a second stack left running) used to
+            # open it happily, and both then read each other's replies.
+            self.serialConnection = serial.Serial(self.port, self.baudrate, timeout=self.timeout,
+                                                  exclusive=True)
+        except serial.serialutil.SerialException as e:
+            self.node.get_logger().error('Unable to connect to IMU at port %s: %s' % (self.port, e))
+            self.node.get_logger().error('Check that the device is connected, and that no other '
+                                         'bno055 node (or a second stack) holds the port')
             sys.exit(1)
 
     def read(self, reg_addr, length):
