@@ -29,10 +29,12 @@
 
 import sys
 import threading
+import time
 
 from bno055.connectors.i2c import I2C
 from bno055.connectors.uart import UART
 from bno055.error_handling.exceptions import BusOverRunException
+from bno055.link_watch import LinkWatch
 from bno055.params.NodeParameters import NodeParameters
 from bno055.sensor.SensorService import SensorService
 import rclpy
@@ -95,6 +97,26 @@ def main(args=None):
 
         # Create lock object to prevent overlapping data queries
         lock = threading.Lock()
+        # A read loop that stopped giving data: said once as an error, the chip reconfigured
+        # when it answers again (LinkWatch).
+        link = LinkWatch(time.monotonic())
+        port = node.param.uart_port.value
+
+        def no_data(answered, error):
+            lost_now, reconfigure = link.bad(time.monotonic(), answered)
+            if lost_now:
+                node.get_logger().error(
+                    'IMU gave no data for %.1f s (%s): no /imu until it does. %s'
+                    % (LinkWatch.LOST_AFTER, error,
+                       'Out of fusion: reconfiguring it' if answered else
+                       "Nothing answers on %s: check the IMU's power and wiring; a hung "
+                       'BNO055 needs its power cycled' % port))
+            elif not link.lost and not answered:
+                node.get_logger().warn('Receiving sensor data failed with %s' % error)
+            if reconfigure:
+                if not lost_now:
+                    node.get_logger().info('IMU answering again, out of fusion: reconfiguring it')
+                node.sensor.configure()
 
         def read_data():
             """Periodic data_query_timer executions to retrieve sensor IMU data."""
@@ -113,13 +135,17 @@ def main(args=None):
                 # data not available yet, wait for next cycle | see #5
                 return
             except ZeroDivisionError:
-                # division by zero in get_sensor_data, return
+                # An all-zero quaternion: the chip answered, out of fusion.
+                no_data(True, 'no orientation: all-zero quaternion')
                 return
             except Exception as e:  # noqa: B902
-                node.get_logger().warn('Receiving sensor data failed with %s:"%s"'
-                                       % (type(e).__name__, e))
+                no_data(False, '%s:"%s"' % (type(e).__name__, e))
+                return
             finally:
                 lock.release()
+            outage = link.good(time.monotonic())
+            if outage is not None:
+                node.get_logger().info('IMU data back after %.1f s' % outage)
 
         def log_calibration_status():
             """Periodic logging of calibration data (quality indicators)."""
@@ -168,7 +194,8 @@ def main(args=None):
             # Out of fusion, so the next start's first request is not refused with 0x07.
             node.sensor.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
+        # Ctrl-C has had rclpy's signal handler shut the context down already.
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

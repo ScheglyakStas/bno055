@@ -121,7 +121,9 @@ class SensorService:
                         'Retrying first contact with the IMU (attempt %d): %s' % (attempt, last_error))
                 sleep(self.FIRST_CONTACT_INTERVAL)
         self.node.get_logger().error(
-            'Communication error: no valid answer from the IMU in %d attempts, last: %s'
+            'Communication error: no valid answer from the IMU in %d attempts, last: %s. '
+            "Nothing answering at all: check the IMU's power and wiring; a hung BNO055 (no "
+            'reset line here) needs its power cycled, which a reboot of the Jetson may not do'
             % (self.FIRST_CONTACT_ATTEMPTS, last_error))
         self.node.get_logger().error('Shutting down ROS node...')
         sys.exit(1)
